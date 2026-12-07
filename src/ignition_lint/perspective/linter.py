@@ -15,10 +15,12 @@ Usage:
 """
 
 import argparse
+import copy
 import json
 import os
 import re
 import sys
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +42,7 @@ except ImportError:  # pragma: no cover - optional dependency
 
 from ..reporting import LintIssue, LintSeverity
 from ..schemas import schema_path_for as _schema_path_for
+from ..schemas.generate import extract_components
 from ..validators.expression import ExpressionValidator
 from ..validators.jython import (
     JythonValidator,
@@ -49,8 +52,18 @@ from ..validators.jython import (
 
 
 class IgnitionPerspectiveLinter:
-    def __init__(self, schema_path: str = None):
-        """Initialize the linter with the component schema."""
+    def __init__(
+        self,
+        schema_path: str = None,
+        module_paths: Iterable[str | Path] | None = None,
+    ):
+        """Initialize the linter with the component schema.
+
+        ``module_paths`` are third-party Ignition modules (``.modl``/``.jar``
+        files, ``*.components.json`` files, or folders of them) whose
+        Perspective components are linted like the built-in ``ia.*`` ones.
+        Raises ``GenerateError`` when a path holds no component definitions.
+        """
         if schema_path is None:
             schema_path = _schema_path_for("robust")
         else:
@@ -59,6 +72,14 @@ class IgnitionPerspectiveLinter:
         self.schema_path = schema_path
         self.jsonschema_available = JSONSCHEMA_AVAILABLE and validate is not None
         self.schema = self._load_schema(schema_path)
+        module_components = (
+            extract_components(Path(p) for p in module_paths).components
+            if module_paths
+            else {}
+        )
+        self.module_component_types = frozenset(module_components)
+        if module_components:
+            self.schema = self._schema_with_types(self.schema, module_components)
         self._schema_validator = None
         self.issues: list[LintIssue] = []
         self.component_stats = {
@@ -79,6 +100,10 @@ class IgnitionPerspectiveLinter:
         self.expression_validator = ExpressionValidator()
         self.known_prop_names = self._extract_known_props()
         self._component_props = self._load_component_props()
+        for comp_type, props in module_components.items():
+            self._component_props[comp_type] = (
+                self._component_props.get(comp_type, frozenset()) | props
+            )
 
         # Known best practices patterns
         self.best_practices = {
@@ -101,6 +126,30 @@ class IgnitionPerspectiveLinter:
             raise FileNotFoundError(f"Schema file not found: {schema_path}") from e
         except json.JSONDecodeError as e:
             raise ValueError(f"Invalid JSON in schema file: {schema_path}: {e}") from e
+
+    @staticmethod
+    def _schema_with_types(schema: dict, component_types: Iterable[str]) -> dict:
+        """Return a copy of ``schema`` whose component ``type`` rule accepts
+        ``component_types`` as well as the types it already lists."""
+        schema = copy.deepcopy(schema)
+        type_schema = schema.get("properties", {}).get("type")
+        if not isinstance(type_schema, dict):
+            return schema
+        types = sorted(set(component_types))
+        if isinstance(type_schema.get("enum"), list):
+            type_schema["enum"] = sorted(set(type_schema["enum"]) | set(types))
+        pattern = type_schema.get("pattern")
+        if isinstance(pattern, str):
+            body = pattern[1:] if pattern.startswith("^") else pattern
+            extra = "|".join(re.escape(t) + "$" for t in types)
+            type_schema["pattern"] = f"^(?:{body}|{extra})"
+        return schema
+
+    def _is_component_type(self, comp_type: Any) -> bool:
+        """True for a built-in ``ia.*`` type or one a loaded module provides."""
+        return isinstance(comp_type, str) and (
+            comp_type.startswith("ia.") or comp_type in self.module_component_types
+        )
 
     def _extract_known_props(self) -> frozenset:
         """Extract known property names from the loaded component schema.
@@ -218,16 +267,12 @@ class IgnitionPerspectiveLinter:
     def extract_components_with_context(
         self, view_data: dict, file_path: str
     ) -> list[tuple[dict, str, str]]:
-        """Extract all ia.* components with their context path."""
+        """Extract all ia.* and loaded-module components with their context path."""
         components = []
 
         def extract_recursive(obj, path="root"):
             if isinstance(obj, dict):
-                if (
-                    "type" in obj
-                    and isinstance(obj["type"], str)
-                    and obj["type"].startswith("ia.")
-                ):
+                if self._is_component_type(obj.get("type")):
                     components.append((obj, file_path, path))
 
                 if "children" in obj and isinstance(obj["children"], list):
@@ -294,9 +339,10 @@ class IgnitionPerspectiveLinter:
                     file_path=file_path,
                     component_path=unknown_path,
                     component_type=comp_type,
-                    suggestion="Check the type for a typo. If it is a component "
-                    "from a newer Ignition version, regenerate the component "
-                    "list (python -m ignition_lint.schemas.generate).",
+                    suggestion="Check the type for a typo. If it comes from a "
+                    "third-party module, pass the module with --module. If it "
+                    "is a component from a newer Ignition version, regenerate "
+                    "the component list (python -m ignition_lint.schemas.generate).",
                 )
             )
 
@@ -320,27 +366,23 @@ class IgnitionPerspectiveLinter:
         )
         return False
 
-    @staticmethod
-    def _is_linted_component(node: Any, target_component_type: str | None) -> bool:
+    def _is_linted_component(
+        self, node: Any, target_component_type: str | None
+    ) -> bool:
         """True if lint_file gives this node its own component lint pass."""
         comp_type = node.get("type") if isinstance(node, dict) else None
-        return (
-            isinstance(comp_type, str)
-            and comp_type.startswith("ia.")
-            and (
-                not target_component_type or comp_type.startswith(target_component_type)
-            )
+        return self._is_component_type(comp_type) and (
+            not target_component_type or comp_type.startswith(target_component_type)
         )
 
-    @classmethod
     def _linted_on_path(
-        cls, component: dict, nesting: list, target_component_type: str | None
+        self, component: dict, nesting: list, target_component_type: str | None
     ) -> bool:
         """True if any descendant along ``children.i.children.j...`` is linted."""
         node: Any = component
         for index in nesting[1::2]:
             node = node["children"][index]
-            if cls._is_linted_component(node, target_component_type):
+            if self._is_linted_component(node, target_component_type):
                 return True
         return False
 

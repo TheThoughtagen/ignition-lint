@@ -1,8 +1,10 @@
 """Regenerate the Perspective component list from Ignition's own module files.
 
-Each Perspective component ships its definition (id and props schema) as a
-``*.components.json`` resource inside a module jar. This reads those
-definitions and updates two schema files in place:
+Each Perspective component ships its definition (id and props schema) inside
+a module jar, either as a ``*.components.json`` resource (Inductive
+Automation's modules) or as ``components/<id>/props.json`` (third-party
+modules such as Forge UI Kit). This reads those definitions and updates two
+schema files in place:
 
 - ``core-ia-components-schema-robust.json``: the ``type`` enum and pattern
 - ``component-props.json``: each component's top-level props
@@ -73,24 +75,43 @@ def _iter_jars(archive: zipfile.ZipFile) -> Iterator[zipfile.ZipFile]:
             continue
 
 
+# ``components/<id>/props.json``: one props schema per folder, the folder named
+# after the component id (Forge UI Kit puts it under ``schemas/``).
+_PROPS_JSON = re.compile(r"(?:^|/)components/([^/]+)/props\.json$")
+
+
+def _read_definition_file(data: bytes, where: str) -> object:
+    try:
+        return json.loads(data)
+    except (json.JSONDecodeError, UnicodeDecodeError) as e:
+        raise GenerateError(f"Cannot read {where}: {e}") from e
+
+
+def _components_list(data: object, where: str) -> list[dict]:
+    components = data.get("components", []) if isinstance(data, dict) else None
+    if not isinstance(components, list) or not all(
+        isinstance(c, dict) for c in components
+    ):
+        raise GenerateError(
+            f"Unexpected {where}: expected an object whose 'components' "
+            "is a list of objects"
+        )
+    return components
+
+
 def _component_definitions(jar: zipfile.ZipFile, source: Path) -> Iterator[dict]:
     for name in jar.namelist():
-        if not name.endswith(".components.json"):
-            continue
         where = f"{name} in {source}"
-        try:
-            data = json.loads(jar.read(name))
-        except (json.JSONDecodeError, UnicodeDecodeError) as e:
-            raise GenerateError(f"Cannot read {where}: {e}") from e
-        components = data.get("components", []) if isinstance(data, dict) else None
-        if not isinstance(components, list) or not all(
-            isinstance(c, dict) for c in components
-        ):
-            raise GenerateError(
-                f"Unexpected {where}: expected an object whose 'components' "
-                "is a list of objects"
-            )
-        yield from components
+        if name.endswith(".components.json"):
+            data = _read_definition_file(jar.read(name), where)
+            yield from _components_list(data, where)
+            continue
+        match = _PROPS_JSON.search(name)
+        if match:
+            schema = _read_definition_file(jar.read(name), where)
+            if not isinstance(schema, dict):
+                raise GenerateError(f"Unexpected {where}: expected a JSON object")
+            yield {"id": match.group(1), "schema": schema}
 
 
 def _module_name_version(modl: zipfile.ZipFile) -> tuple[str, str] | None:
@@ -109,16 +130,36 @@ def _archive_files(sources: Iterable[Path]) -> Iterator[Path]:
         if not source.exists():
             raise GenerateError(f"Source not found: {source}")
         if source.is_dir():
-            for pattern in ("*.modl", "*.jar"):
+            for pattern in ("*.modl", "*.jar", "*.components.json"):
                 yield from sorted(source.rglob(pattern))
         else:
             yield source
 
 
+def _add_definition(found: Extracted, definition: dict) -> bool:
+    comp_id = definition.get("id")
+    if not comp_id:
+        return False
+    props = _top_level_props(definition.get("schema", {}))
+    found.components.setdefault(comp_id, set()).update(props)
+    return True
+
+
 def extract_components(sources: Iterable[Path]) -> Extracted:
-    """Read every component definition from .modl or .jar files (or folders)."""
+    """Read every component definition from module files (or folders of them).
+
+    A source is a ``.modl``, a ``.jar``, a ``*.components.json`` file (for a
+    module whose jar keeps its definitions somewhere this does not look), or
+    a folder holding any of these.
+    """
     found = Extracted()
     for path in _archive_files(Path(s) for s in sources):
+        if path.name.endswith(".components.json"):
+            where = str(path)
+            data = _read_definition_file(path.read_bytes(), where)
+            for definition in _components_list(data, where):
+                _add_definition(found, definition)
+            continue
         try:
             archive = zipfile.ZipFile(path)
         except zipfile.BadZipFile:
@@ -128,20 +169,15 @@ def extract_components(sources: Iterable[Path]) -> Extracted:
             count = 0
             for jar in jars:
                 for definition in _component_definitions(jar, path):
-                    comp_id = definition.get("id")
-                    if not comp_id:
-                        continue
-                    props = _top_level_props(definition.get("schema", {}))
-                    found.components.setdefault(comp_id, set()).update(props)
-                    count += 1
+                    count += _add_definition(found, definition)
             if count and path.suffix == ".modl":
                 name_version = _module_name_version(archive)
                 if name_version:
                     found.modules[name_version[0]] = name_version[1]
     if not found.components:
         raise GenerateError(
-            "No Perspective component definitions (*.components.json) found in "
-            "the given source"
+            "No Perspective component definitions (*.components.json or "
+            "components/<id>/props.json) found in the given source"
         )
     return found
 

@@ -14,6 +14,7 @@ from .json_linter import ValidationError as NamingError
 from .perspective.linter import IgnitionPerspectiveLinter
 from .reporting import LintIssue, LintReport, LintSeverity, format_report_text
 from .schemas import SCHEMA_FILES, schema_path_for
+from .schemas.generate import GenerateError, extract_components
 from .scripts.linter import IgnitionScriptLinter, ScriptLintIssue
 from .scripts.linter import LintSeverity as ScriptSeverity
 from .suppression import build_suppression_config
@@ -80,10 +81,11 @@ def lint_perspective(
     schema_mode: str,
     component_type: str | None,
     verbose: bool,
+    modules: Sequence[Path] = (),
 ) -> LintReport:
     report = LintReport()
     schema_path = schema_path_for(schema_mode)
-    linter = IgnitionPerspectiveLinter(str(schema_path))
+    linter = IgnitionPerspectiveLinter(str(schema_path), module_paths=modules)
     linter.lint_project(str(target), target_component_type=component_type)
     report.extend(linter.issues)
     return report
@@ -94,6 +96,7 @@ def lint_perspective_files(
     schema_mode: str,
     component_type: str | None,
     index_root: Path | None = None,
+    modules: Sequence[Path] = (),
 ) -> LintReport:
     """Lint an explicit list of view.json files.
 
@@ -105,7 +108,7 @@ def lint_perspective_files(
     """
     report = LintReport()
     schema_path = schema_path_for(schema_mode)
-    linter = IgnitionPerspectiveLinter(str(schema_path))
+    linter = IgnitionPerspectiveLinter(str(schema_path), module_paths=modules)
     if index_root is not None:
         linter.build_view_index(str(index_root))
     for vf in view_files:
@@ -132,6 +135,7 @@ def lint_target_directory(
     component_style_rgx: str | None,
     parameter_style_rgx: str | None,
     allow_acronyms: bool,
+    modules: Sequence[Path] = (),
 ) -> LintReport:
     """Lint an arbitrary directory recursively, auto-discovering view.json and .py files."""
     report = LintReport()
@@ -148,7 +152,11 @@ def lint_target_directory(
         print(f"📁 Found {len(view_files)} view.json files", file=sys.stderr)
         report.merge(
             lint_perspective_files(
-                view_files, schema_mode, component_type, index_root=target
+                view_files,
+                schema_mode,
+                component_type,
+                index_root=target,
+                modules=modules,
             )
         )
 
@@ -233,6 +241,15 @@ def parse_args() -> argparse.Namespace:
         help="Perspective schema strictness",
     )
     parser.add_argument(
+        "--module",
+        action="append",
+        type=Path,
+        default=[],
+        metavar="PATH",
+        help="Third-party Ignition module whose Perspective components views "
+        "use (.modl, .jar, *.components.json, or a folder of them); repeatable",
+    )
+    parser.add_argument(
         "--profile",
         choices=PROFILE_CHECKS.keys(),
         default="default",
@@ -304,6 +321,13 @@ def main() -> int:
     report = LintReport(suppression=suppression)
     fail_threshold = LintSeverity.from_string(args.fail_on)
 
+    if args.module:
+        try:
+            extract_components(args.module)
+        except GenerateError as e:
+            print(f"❌ --module: {e}", file=sys.stderr)
+            return 1
+
     if args.files:
         patterns = [
             pattern.strip() for pattern in args.files.split(",") if pattern.strip()
@@ -339,6 +363,7 @@ def main() -> int:
                 args.component_style_rgx,
                 args.parameter_style_rgx,
                 args.allow_acronyms,
+                modules=args.module,
             )
         )
     elif args.project:
@@ -360,6 +385,7 @@ def main() -> int:
                         args.schema_mode,
                         args.component,
                         args.verbose,
+                        modules=args.module,
                     )
                 )
             else:

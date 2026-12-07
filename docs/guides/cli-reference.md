@@ -28,6 +28,7 @@ ignition-lint [OPTIONS]
 | `--allow-acronyms` | | Allow acronyms in names | `false` |
 | `--component` | `-c` | Filter Perspective linting to a component type prefix | — |
 | `--schema-mode` | | Schema strictness: `strict`, `robust`, `permissive` | `robust` |
+| `--module` | | A third-party Ignition module whose Perspective components your views use: a `.modl`, a `.jar`, a `*.components.json` file, or a folder of them. Its components are then linted like the built-in `ia.*` ones. Repeatable. Exits 1 if a path holds no component definitions | — |
 | `--verbose` | `-v` | Show detailed output | `false` |
 | `--report-format` | | Output format: `text` or `json` | `text` |
 | `--fail-on` | | Minimum severity that causes a non-zero exit code: `error`, `warning`, `info`, `style` | `error` |
