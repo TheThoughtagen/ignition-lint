@@ -1,5 +1,23 @@
+import os
+import subprocess
+import sys
+
 from ignition_lint.cli import determine_checks
 from ignition_lint.json_linter import JsonLinter
+
+
+def test_text_report_with_cp1252_stdout(tmp_path):
+    (tmp_path / "code.py").write_text("value = 1\n", encoding="utf-8")
+    result = subprocess.run(
+        [sys.executable, "-m", "ignition_lint.cli", "--target", str(tmp_path)],
+        capture_output=True,
+        encoding="cp1252",
+        env={**os.environ, "PYTHONIOENCODING": "cp1252:strict"},
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "LINT RESULTS" in result.stdout
+    assert "No issues found" in result.stdout
 
 
 def test_determine_checks_profile_defaults():

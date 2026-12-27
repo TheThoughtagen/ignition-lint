@@ -449,7 +449,10 @@ def main() -> int:
         }
         print(json.dumps(output, indent=2))
     else:
-        print(format_report_text(report))
+        text = format_report_text(report)
+        if encoding := getattr(sys.stdout, "encoding", None):
+            text = text.encode(encoding, errors="backslashreplace").decode(encoding)
+        print(text)
 
     return 1 if report.has_failures(fail_threshold) else 0
 
